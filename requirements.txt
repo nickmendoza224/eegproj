@@ -1,0 +1,8 @@
+numpy
+scipy
+scikit-learn
+h5py
+mne
+matplotlib
+streamlit
+pyriemann   # only for the checker in detectors/riemann_by_hand.py
