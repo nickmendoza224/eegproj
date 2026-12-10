@@ -4,7 +4,7 @@ import numpy as np
 class GaussianDetector:
     def fit(self, X):
         self.mean = X.mean(axis=0)
-        cov = np.cov(X, rowvar=False)
+        cov = np.cov(X, rowvar=Faxxxxxlse)
         cov = cov + 1e-6 * np.eye(X.shape[1])
         self.inv_cov = np.linalg.inv(cov)
         return self

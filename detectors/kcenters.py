@@ -1,22 +1,3 @@
-"""K-centers detector (Tax, one-class "boundary" method), written step by step.
-
-Goal (Tax):  choose K centers so the worst-covered training point is as close
-             as possible to its nearest center
-
-        min over centers  of  max over points  of  min over centers  ||x_i - c_k||
-
-How we build the centers (farthest-first), same as the worked example:
-    Step 0  start:  center 1 = the training point closest to the mean
-    Step 1  for every point, distance to its NEAREST center so far
-    Step 2  the point with the LARGEST of those distances becomes the next center
-    Step 3  repeat steps 1-2 until there are K centers
-    Step 4  radius = largest remaining distance (the ball size that covers all)
-Scoring:   score(x) = distance from x to its nearest center
-           (bigger than the radius -> outside every ball -> anomaly)
-
-Try the number-line example from the notes:
-    python -m detectors.kcenters
-"""
 import numpy as np
 
 
@@ -31,13 +12,12 @@ class KCentersDetector:
     # ------------------------------------------------------------ helper math
     @staticmethod
     def distance(A, B):
-        """Euclidean distance from every row of A to every row of B.
-        ||x - c|| = sqrt( sum_j (x_j - c_j)^2 )          -> shape (len(A), len(B))
-        """
+        """Euclidean distance from every row of A to every row of B. 
+        ||x - c|| = sqrt( sum_j (x_j - c_j)^2 ) -> shape (len(A), len(B))"""
         return np.sqrt(((A[:, None, :] - B[None, :, :]) ** 2).sum(axis=2))
 
     def nearest_center_distance(self, Z, centers):
-        """Step 1: for every point, the distance to its NEAREST center (min over k)."""
+        """Step 1: For every point, the distance to its NEAREST center (min over k)."""
         return self.distance(Z, centers).min(axis=1)
 
     # ------------------------------------------------------------ the steps
