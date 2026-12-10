@@ -6,12 +6,14 @@ Siena recording and write the results + poster figures.
 
 Steps
   1. prepare  : load each .h5 once, compute covariances + band power, cache them
-  2. experiment A (same protocol for both detectors, per recording):
+  2. experiment A (same protocol for every detector in PER_RECORDING):
        train on the first 10 min (must be seizure-free), threshold = mu + 3 sigma
        of the training scores, evaluate on the rest of the recording
   3. experiment B (isolation forest, cross-patient):
        leave one patient out, train on normal epochs of the other 13 patients
-  4. write results/*.csv, results/summary.md and results/figures/*.png
+  4. experiment C (K-centers, choice of K):
+       same protocol as A, repeated for K = 1, 3, 5, 10
+  5. write results/*.csv, results/summary.md and results/figures/*.png
 """
 import sys
 from collections import defaultdict
@@ -20,6 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from detectors.iforest import IsolationForestDetector
+from detectors.kcenters import KCentersDetector
 from detectors.riemann import RiemannDetector
 from eeg_io.loaders import DATA_DIR, find_files, load_h5
 from evaluate import EPOCH_SEC, evaluate, pool
@@ -29,8 +32,19 @@ from features.covariance import covariances
 TRAIN_MIN = 10                                   # minutes of each recording used for training
 N_TRAIN = int(TRAIN_MIN * 60 / EPOCH_SEC)        # = 60 epochs
 K = 3.0                                          # threshold = mu + K * sigma
+K_SWEEP = (1, 3, 5, 10)                          # K values tried in experiment C
 RESULTS = Path("results")
 FIGS = RESULTS / "figures"
+
+
+# Detectors in experiment A: key, label for the table, how to build a fresh one,
+# and which cached feature it reads ("covs" = covariance matrices, "bp" = band power).
+# To add a detector: write it with fit() / score() and add one line here.
+PER_RECORDING = [
+    ("riemann",  "Riemannian distance", lambda: RiemannDetector(k=K),            "covs"),
+    ("iforest",  "Isolation forest",    lambda: IsolationForestDetector(),       "bp"),
+    ("kcenters", "K-centers (K = 5)",   lambda: KCentersDetector(n_centers=5),   "bp"),
+]
 
 
 def patient_of(name):                            # "05_PN05-2.h5" -> "PN05"
@@ -55,34 +69,42 @@ def prepare(data_dir):
 
 
 # ------------------------------------------------------------------ 2. experiment A
-def per_recording(recs):
-    by_det = {"riemann": defaultdict(list), "iforest": defaultdict(list)}
+def train_and_test(det, feats, labels):
+    """The one protocol every detector gets, so the comparison is fair:
+    fit on the first N_TRAIN epochs, threshold = mu + K sigma of the training
+    scores, score the rest of the recording."""
+    det.fit(feats[:N_TRAIN])
+    train_s = det.score(feats[:N_TRAIN])
+    thr = train_s.mean() + K * train_s.std(ddof=1)
+    scores = det.score(feats[N_TRAIN:])
+    return evaluate(scores, thr, labels[N_TRAIN:]), scores, thr
+
+
+def usable(lab):
+    """Why a recording can't be used in the per-recording protocol (None = fine)."""
+    if len(lab) <= N_TRAIN + 1:
+        return "shorter than the training segment"
+    if (lab[:N_TRAIN] > 0).any():
+        return f"seizure inside the first {TRAIN_MIN} min"
+    return None
+
+
+def per_recording(recs, detectors=PER_RECORDING):
+    by_det = {key: defaultdict(list) for key, *_ in detectors}
     timelines, skipped = {}, []
     for name, r in recs.items():
-        lab = r["labels"]
-        if len(lab) <= N_TRAIN + 1:
-            skipped.append((name, "shorter than the training segment")); continue
-        if (lab[:N_TRAIN] > 0).any():
-            skipped.append((name, f"seizure inside the first {TRAIN_MIN} min")); continue
+        why = usable(r["labels"])
+        if why:
+            skipped.append((name, why)); continue
 
-        test_lab = lab[N_TRAIN:]
-        # Riemann: covariance matrices
-        rd = RiemannDetector(k=K).fit(r["covs"][:N_TRAIN])
-        r_scores = rd.score(r["covs"][N_TRAIN:])
-        by_det["riemann"][patient_of(name)].append(evaluate(r_scores, rd.threshold, test_lab))
-
-        # Isolation forest: band-power features, same split, same threshold rule
-        fd = IsolationForestDetector().fit(r["bp"][:N_TRAIN])
-        train_s = fd.score(r["bp"][:N_TRAIN])
-        f_thr = train_s.mean() + K * train_s.std(ddof=1)
-        f_scores = fd.score(r["bp"][N_TRAIN:])
-        by_det["iforest"][patient_of(name)].append(evaluate(f_scores, f_thr, test_lab))
-
-        timelines[name] = (test_lab, r_scores, rd.threshold, f_scores, f_thr)
-        print(f"  {name:18s} riemann {by_det['riemann'][patient_of(name)][-1]['caught']}/"
-              f"{by_det['riemann'][patient_of(name)][-1]['events']}  "
-              f"iforest {by_det['iforest'][patient_of(name)][-1]['caught']}/"
-              f"{by_det['iforest'][patient_of(name)][-1]['events']}", flush=True)
+        runs, line = {}, f"  {name:18s}"
+        for key, _, make, feat in detectors:
+            res, scores, thr = train_and_test(make(), r[feat], r["labels"])
+            by_det[key][patient_of(name)].append(res)
+            runs[key] = (scores, thr)
+            line += f" {key} {res['caught']}/{res['events']}"
+        timelines[name] = (r["labels"][N_TRAIN:], runs)
+        print(line, flush=True)
 
     rows = {det: [pool(parts, patient=p, recordings=len(parts))
                   for p, parts in sorted(d.items())] for det, d in by_det.items()}
@@ -108,7 +130,27 @@ def cross_patient(recs, max_train=20000, seed=0):
     return rows
 
 
-# ------------------------------------------------------------------ 4. output
+# ------------------------------------------------------------------ 4. experiment C
+def kcenters_sweep(recs, ks=K_SWEEP):
+    """Experiment A protocol for K-centers only, once per K."""
+    out = {}
+    for k in ks:
+        dets = [(f"K={k}", f"K-centers (K = {k})", lambda k=k: KCentersDetector(n_centers=k), "bp")]
+        by_det = {dets[0][0]: defaultdict(list)}
+        for name, r in recs.items():
+            if usable(r["labels"]):
+                continue
+            res, _, _ = train_and_test(dets[0][2](), r["bp"], r["labels"])
+            by_det[dets[0][0]][patient_of(name)].append(res)
+        out[k] = [pool(parts, patient=p, recordings=len(parts))
+                  for p, parts in sorted(by_det[dets[0][0]].items())]
+        o = overall(out[k])
+        print(f"  K = {k:2d}: caught {o['caught']}/{o['events']}, "
+              f"{o['fa_per_hour']:.2f} false alarms / h, mean AUROC {o['mean_auroc']:.3f}", flush=True)
+    return out
+
+
+# ------------------------------------------------------------------ 5. output
 def overall(rows):
     ev, ca = sum(r["events"] for r in rows), sum(r["caught"] for r in rows)
     fa, hrs = sum(r["false_alarms"] for r in rows), sum(r["normal_hours"] for r in rows)
@@ -123,38 +165,39 @@ def write_csv(rows, path):
         w.writeheader(); w.writerows(rows)
 
 
-def figures(rows_a, timelines):
+def figures(rows_a, timelines, detectors=PER_RECORDING):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    # (1) per-patient AUROC, both detectors, same protocol
-    pts = [r["patient"] for r in rows_a["riemann"]]
-    x = np.arange(len(pts))
+    # (1) per-patient AUROC, every detector, same protocol
+    pts = [r["patient"] for r in rows_a[detectors[0][0]]]
+    x, w = np.arange(len(pts)), 0.8 / len(detectors)
     fig, ax = plt.subplots(figsize=(10, 4))
-    ax.bar(x - 0.2, [r["auroc"] for r in rows_a["riemann"]], 0.4, label="Riemannian distance")
-    ax.bar(x + 0.2, [r["auroc"] for r in rows_a["iforest"]], 0.4, label="Isolation forest")
+    for i, (key, label, *_) in enumerate(detectors):
+        ax.bar(x + (i - (len(detectors) - 1) / 2) * w, [r["auroc"] for r in rows_a[key]], w, label=label)
     ax.axhline(0.5, color="gray", ls="--", lw=1, label="chance")
     ax.set_xticks(x, pts, rotation=45); ax.set_ylim(0, 1); ax.set_ylabel("AUROC")
     ax.set_title("Per-patient AUROC (trained on first 10 min of each recording)")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=3)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=len(detectors) + 1)
     fig.tight_layout(); fig.savefig(FIGS / "auroc_per_patient.png", dpi=200)
     plt.close(fig)
 
     # (2) example timelines: recordings where Riemann separates seizures best
-    best = sorted(timelines, key=lambda n: -_auroc(timelines[n][0], timelines[n][1]))[:3]
+    first = detectors[0][0]
+    best = sorted(timelines, key=lambda n: -_auroc(timelines[n][0], timelines[n][1][first][0]))[:3]
     for name in best:
-        lab, rs, rthr, fs, fthr = timelines[name]
+        lab, runs = timelines[name]
         minutes = (np.arange(len(lab)) * EPOCH_SEC + TRAIN_MIN * 60) / 60
-        fig, axes = plt.subplots(2, 1, figsize=(11, 5), sharex=True)
-        for ax, s, thr, title in [(axes[0], rs, rthr, "Riemannian distance to normal mean"),
-                                  (axes[1], fs, fthr, "Isolation-forest anomaly score")]:
+        fig, axes = plt.subplots(len(detectors), 1, figsize=(11, 2.5 * len(detectors)), sharex=True)
+        for ax, (key, label, *_) in zip(axes, detectors):
+            s, thr = runs[key]
             for a, b in _runs(lab > 0):
                 ax.axvspan(minutes[a], minutes[b - 1] + EPOCH_SEC / 60, color="orange", alpha=0.35)
             ax.plot(minutes, s, lw=0.8)
             ax.axhline(thr, color="red", ls="--", lw=1, label="threshold (mu + 3 sigma)")
-            ax.set_title(title, fontsize=10); ax.legend(loc="upper right", fontsize=8)
-        axes[1].set_xlabel("minutes into recording (orange = labelled seizure)")
+            ax.set_title(f"{label} score", fontsize=10); ax.legend(loc="upper right", fontsize=8)
+        axes[-1].set_xlabel("minutes into recording (orange = labelled seizure)")
         fig.suptitle(name.replace(".h5", "")); fig.tight_layout()
         fig.savefig(FIGS / f"timeline_{name.replace('.h5', '')}.png", dpi=200); plt.close(fig)
 
@@ -178,23 +221,29 @@ def main():
     recs = prepare(data_dir)
     print(f"   {len(recs)} recordings, {len({patient_of(n) for n in recs})} patients")
 
-    print("2. per-recording protocol (Riemann vs isolation forest) ...")
+    print("2. per-recording protocol (" + ", ".join(k for k, *_ in PER_RECORDING) + ") ...")
     rows_a, timelines, skipped = per_recording(recs)
     print("3. cross-patient isolation forest (leave one patient out) ...")
     rows_b = cross_patient(recs)
+    print("4. K-centers: choice of K ...")
+    rows_c = kcenters_sweep(recs)
 
-    write_csv(rows_a["riemann"], RESULTS / "riemann_per_recording.csv")
-    write_csv(rows_a["iforest"], RESULTS / "iforest_per_recording.csv")
+    for key, *_ in PER_RECORDING:
+        write_csv(rows_a[key], RESULTS / f"{key}_per_recording.csv")
     write_csv(rows_b, RESULTS / "iforest_cross_patient.csv")
+    write_csv([{"K": k, **overall(rows)} for k, rows in rows_c.items()],
+              RESULTS / "kcenters_k_sweep.csv")
     figures(rows_a, timelines)
 
     lines = ["# Results", "",
-             f"Data: {len(recs)} Siena recordings, 14 patients, 10 s epochs, 19 channels, 128 Hz.", "",
+             f"Data: {len(recs)} Siena recordings, {len({patient_of(n) for n in recs})} patients, "
+             "10 s epochs, 19 channels, 128 Hz.", "",
              "| Detector | Protocol | Seizures caught | False alarms / h | Mean AUROC |",
              "|---|---|---|---|---|"]
-    for label, rows, proto in [("Riemannian distance", rows_a["riemann"], f"per recording, first {TRAIN_MIN} min"),
-                               ("Isolation forest", rows_a["iforest"], f"per recording, first {TRAIN_MIN} min"),
-                               ("Isolation forest", rows_b, "cross-patient (leave one patient out)")]:
+    table = [(label, rows_a[key], f"per recording, first {TRAIN_MIN} min")
+             for key, label, *_ in PER_RECORDING]
+    table.append(("Isolation forest", rows_b, "cross-patient (leave one patient out)"))
+    for label, rows, proto in table:
         o = overall(rows)
         lines.append(f"| {label} | {proto} | {o['caught']}/{o['events']} | "
                      f"{o['fa_per_hour']:.2f} | {o['mean_auroc']:.3f} |")
@@ -202,6 +251,11 @@ def main():
               "cross-patient = 99th percentile of training scores.",
               f"Skipped {len(skipped)} recording(s) in the per-recording protocol:"]
     lines += [f"- {n}: {why}" for n, why in skipped]
+    lines += ["", "## K-centers: choice of K (per recording, first 10 min)", "",
+              "| K | Seizures caught | False alarms / h | Mean AUROC |", "|---|---|---|---|"]
+    for k, rows in rows_c.items():
+        o = overall(rows)
+        lines.append(f"| {k} | {o['caught']}/{o['events']} | {o['fa_per_hour']:.2f} | {o['mean_auroc']:.3f} |")
     (RESULTS / "summary.md").write_text("\n".join(lines) + "\n")
     print("\n" + "\n".join(lines))
 
