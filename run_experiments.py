@@ -11,8 +11,8 @@ Steps
        of the training scores, evaluate on the rest of the recording
   3. experiment B (isolation forest, cross-patient):
        leave one patient out, train on normal epochs of the other 13 patients
-  4. experiment C (K-centers, choice of K):
-       same protocol as A, repeated for K = 1, 3, 5, 10
+  4. experiment C (settings sweeps, same protocol as A):
+       K-centers with K = 1, 3, 5, 10; SVDD with kernel width 1, 2, 3, 5 x median distance
   5. write results/*.csv, results/summary.md and results/figures/*.png
 """
 import sys
@@ -24,6 +24,7 @@ import numpy as np
 from detectors.iforest import IsolationForestDetector
 from detectors.kcenters import KCentersDetector
 from detectors.riemann import RiemannDetector
+from detectors.svdd import SVDDDetector
 from eeg_io.loaders import DATA_DIR, find_files, load_h5
 from evaluate import EPOCH_SEC, evaluate, pool
 from features.bandpower import band_power
@@ -32,7 +33,8 @@ from features.covariance import covariances
 TRAIN_MIN = 10                                   # minutes of each recording used for training
 N_TRAIN = int(TRAIN_MIN * 60 / EPOCH_SEC)        # = 60 epochs
 K = 3.0                                          # threshold = mu + K * sigma
-K_SWEEP = (1, 3, 5, 10)                          # K values tried in experiment C
+K_SWEEP = (1, 3, 5, 10)                          # K-centers: K values tried in experiment C
+WIDTH_SWEEP = (1, 2, 3, 5)                       # SVDD: kernel width (x median distance) tried
 RESULTS = Path("results")
 FIGS = RESULTS / "figures"
 
@@ -44,6 +46,7 @@ PER_RECORDING = [
     ("riemann",  "Riemannian distance", lambda: RiemannDetector(k=K),            "covs"),
     ("iforest",  "Isolation forest",    lambda: IsolationForestDetector(),       "bp"),
     ("kcenters", "K-centers (K = 5)",   lambda: KCentersDetector(n_centers=5),   "bp"),
+    ("svdd",     "SVDD",                lambda: SVDDDetector(),                  "bp"),
 ]
 
 
@@ -131,21 +134,21 @@ def cross_patient(recs, max_train=20000, seed=0):
 
 
 # ------------------------------------------------------------------ 4. experiment C
-def kcenters_sweep(recs, ks=K_SWEEP):
-    """Experiment A protocol for K-centers only, once per K."""
+def sweep(recs, values, make, feat="bp"):
+    """Experiment A protocol for one detector, once per setting value.
+    make(v) builds a fresh detector for setting v. Returns {v: per-patient rows}."""
     out = {}
-    for k in ks:
-        dets = [(f"K={k}", f"K-centers (K = {k})", lambda k=k: KCentersDetector(n_centers=k), "bp")]
-        by_det = {dets[0][0]: defaultdict(list)}
+    for v in values:
+        by_patient = defaultdict(list)
         for name, r in recs.items():
             if usable(r["labels"]):
                 continue
-            res, _, _ = train_and_test(dets[0][2](), r["bp"], r["labels"])
-            by_det[dets[0][0]][patient_of(name)].append(res)
-        out[k] = [pool(parts, patient=p, recordings=len(parts))
-                  for p, parts in sorted(by_det[dets[0][0]].items())]
-        o = overall(out[k])
-        print(f"  K = {k:2d}: caught {o['caught']}/{o['events']}, "
+            res, _, _ = train_and_test(make(v), r[feat], r["labels"])
+            by_patient[patient_of(name)].append(res)
+        out[v] = [pool(parts, patient=p, recordings=len(parts))
+                  for p, parts in sorted(by_patient.items())]
+        o = overall(out[v])
+        print(f"  {v:>4}: caught {o['caught']}/{o['events']}, "
               f"{o['fa_per_hour']:.2f} false alarms / h, mean AUROC {o['mean_auroc']:.3f}", flush=True)
     return out
 
@@ -225,14 +228,18 @@ def main():
     rows_a, timelines, skipped = per_recording(recs)
     print("3. cross-patient isolation forest (leave one patient out) ...")
     rows_b = cross_patient(recs)
-    print("4. K-centers: choice of K ...")
-    rows_c = kcenters_sweep(recs)
+    print("4a. K-centers: choice of K ...")
+    rows_k = sweep(recs, K_SWEEP, lambda k: KCentersDetector(n_centers=k))
+    print("4b. SVDD: kernel width (x median distance) ...")
+    rows_w = sweep(recs, WIDTH_SWEEP, lambda f: SVDDDetector(width_factor=f))
 
     for key, *_ in PER_RECORDING:
         write_csv(rows_a[key], RESULTS / f"{key}_per_recording.csv")
     write_csv(rows_b, RESULTS / "iforest_cross_patient.csv")
-    write_csv([{"K": k, **overall(rows)} for k, rows in rows_c.items()],
+    write_csv([{"K": k, **overall(rows)} for k, rows in rows_k.items()],
               RESULTS / "kcenters_k_sweep.csv")
+    write_csv([{"width_x_median": f, **overall(rows)} for f, rows in rows_w.items()],
+              RESULTS / "svdd_width_sweep.csv")
     figures(rows_a, timelines)
 
     lines = ["# Results", "",
@@ -251,11 +258,13 @@ def main():
               "cross-patient = 99th percentile of training scores.",
               f"Skipped {len(skipped)} recording(s) in the per-recording protocol:"]
     lines += [f"- {n}: {why}" for n, why in skipped]
-    lines += ["", "## K-centers: choice of K (per recording, first 10 min)", "",
-              "| K | Seizures caught | False alarms / h | Mean AUROC |", "|---|---|---|---|"]
-    for k, rows in rows_c.items():
-        o = overall(rows)
-        lines.append(f"| {k} | {o['caught']}/{o['events']} | {o['fa_per_hour']:.2f} | {o['mean_auroc']:.3f} |")
+    for title, col, res in [("K-centers: choice of K", "K", rows_k),
+                            ("SVDD: kernel width (x median distance)", "Width", rows_w)]:
+        lines += ["", f"## {title} (per recording, first {TRAIN_MIN} min)", "",
+                  f"| {col} | Seizures caught | False alarms / h | Mean AUROC |", "|---|---|---|---|"]
+        for v, rows in res.items():
+            o = overall(rows)
+            lines.append(f"| {v} | {o['caught']}/{o['events']} | {o['fa_per_hour']:.2f} | {o['mean_auroc']:.3f} |")
     (RESULTS / "summary.md").write_text("\n".join(lines) + "\n")
     print("\n" + "\n".join(lines))
 
